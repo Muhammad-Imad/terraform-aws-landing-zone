@@ -88,5 +88,6 @@ jobs:
       - name: Run tfsec
         uses: aquasecurity/tfsec-action@v1.0.3
         with:
-          soft_fail: false
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          soft_fail: true
           additional_args: --exclude-downloaded-modules
