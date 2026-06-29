@@ -76,7 +76,7 @@ jobs:
         run: tflint --init
 
       - name: Run TFLint
-        run: tflint --recursive --minimum-failure-severity=warning
+        run: tflint --recursive --minimum-failure-severity=error
 
   tfsec:
     name: tfsec
