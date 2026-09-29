@@ -3,19 +3,14 @@ output "vpc_id" {
   value       = aws_vpc.this.id
 }
 
-output "public_subnet_ids" {
-  description = "IDs of the public subnets."
-  value       = aws_subnet.public[*].id
-}
-
 output "private_subnet_ids" {
   description = "IDs of the private subnets."
   value       = aws_subnet.private[*].id
 }
 
-output "nat_gateway_id" {
-  description = "ID of the NAT gateway."
-  value       = aws_nat_gateway.this.id
+output "tgw_attachment_id" {
+  description = "TGW attachment ID. Add it to the network hub's regions.<slot>.spoke_attachments."
+  value       = aws_ec2_transit_gateway_vpc_attachment.this.id
 }
 
 output "baseline_ebs_encryption_enabled" {

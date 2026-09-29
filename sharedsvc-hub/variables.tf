@@ -48,3 +48,45 @@ variable "az_count" {
   type        = number
   default     = 2
 }
+
+variable "transit_gateway_id" {
+  description = "Network hub Transit Gateway ID in this region. Null skips the TGW attachment and default route."
+  type        = string
+  default     = null
+}
+
+variable "github_org" {
+  description = "GitHub org/user that owns the landing zone repository."
+  type        = string
+  default     = "acme"
+}
+
+variable "github_repo" {
+  description = "Landing zone repository name. Null skips the GitHub OIDC CI roles."
+  type        = string
+  default     = null
+}
+
+variable "github_apply_environment" {
+  description = "GitHub Environment (with required reviewers) allowed to assume the apply role."
+  type        = string
+  default     = "production"
+}
+
+variable "organization_id" {
+  description = "AWS Organizations ID (o-...) that CI may operate in."
+  type        = string
+  default     = "o-exampleorgid"
+}
+
+variable "state_bucket_arn" {
+  description = "ARN of the Terraform state bucket used by CI."
+  type        = string
+  default     = "arn:aws:s3:::acme-tf-state-111111111111"
+}
+
+variable "lock_table_arn" {
+  description = "ARN of the DynamoDB state lock table used by CI."
+  type        = string
+  default     = "arn:aws:dynamodb:us-east-1:111111111111:table/acme-tf-locks"
+}

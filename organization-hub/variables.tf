@@ -94,3 +94,15 @@ variable "enable_region_restriction_scp" {
   type        = bool
   default     = true
 }
+
+variable "cicd_account_id" {
+  description = "Account ID hosting the GitHub OIDC CI roles (the shared services account). Null skips the executor-role StackSet."
+  type        = string
+  default     = null
+}
+
+variable "executor_role_target_ous" {
+  description = "OU keys (from organizational_units) whose accounts receive the lz-tf-plan / lz-tf-apply executor roles. Child OUs are included automatically."
+  type        = list(string)
+  default     = ["security", "infrastructure", "workloads"]
+}

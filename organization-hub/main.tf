@@ -38,3 +38,17 @@ module "service_control_policies" {
 
   tags = var.tags
 }
+
+# Terraform executor roles (lz-tf-plan / lz-tf-apply) in every member account
+# of the listed OUs, including accounts vended later. These are the roles the
+# GitHub OIDC CI roles in the CI/CD account hop into.
+module "terraform_executor_roles" {
+  source = "../modules/terraform-executor-roles"
+  count  = var.cicd_account_id != null ? 1 : 0
+
+  cicd_account_id   = var.cicd_account_id
+  deployment_region = var.home_region
+  target_ou_ids     = [for ou in var.executor_role_target_ous : module.organizations.ou_ids[ou]]
+
+  tags = var.tags
+}

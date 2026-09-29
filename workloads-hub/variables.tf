@@ -30,12 +30,17 @@ variable "az_count" {
 
 variable "transit_gateway_id" {
   description = <<-EOT
-    ID of the Transit Gateway shared from the network account via RAM. When set,
-    a VPC attachment is created so this workload reaches centralized egress and
-    other spokes. Leave null to skip the attachment.
+    ID of the Transit Gateway (in this account's region) shared from the
+    network account via RAM. Required: the spoke has no IGW/NAT of its own, so
+    the TGW is its only path to the internet, other spokes and other regions.
+    Take it from the network hub's `transit_gateway_ids` output.
   EOT
   type        = string
-  default     = null
+
+  validation {
+    condition     = can(regex("^tgw-[0-9a-f]+$", var.transit_gateway_id))
+    error_message = "transit_gateway_id must be a Transit Gateway ID (tgw-...)."
+  }
 }
 
 variable "tags" {

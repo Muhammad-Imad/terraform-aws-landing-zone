@@ -19,3 +19,14 @@ tags = {
   Environment = "shared"
   Owner       = "platform-team"
 }
+
+# Network hub TGW in this region (network-hub output transit_gateway_ids).
+transit_gateway_id = "tgw-0abc1234567890def"
+
+# GitHub OIDC CI roles for the landing zone pipeline.
+github_org               = "acme"
+github_repo              = "terraform-aws-landing-zone"
+github_apply_environment = "production"
+organization_id          = "o-exampleorgid"
+state_bucket_arn         = "arn:aws:s3:::acme-tf-state-111111111111"
+lock_table_arn           = "arn:aws:dynamodb:us-east-1:111111111111:table/acme-tf-locks"

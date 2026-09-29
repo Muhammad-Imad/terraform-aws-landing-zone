@@ -1,29 +1,32 @@
-output "transit_gateway_id" {
-  description = "The centralized Transit Gateway ID."
-  value       = module.transit_gateway.transit_gateway_id
+locals {
+  regional_hubs = merge(
+    { for m in module.region_primary : var.regions.primary.region => m },
+    { for m in module.region_secondary : var.regions.secondary.region => m },
+    { for m in module.region_tertiary : var.regions.tertiary.region => m },
+  )
 }
 
-output "transit_gateway_arn" {
-  description = "The centralized Transit Gateway ARN."
-  value       = module.transit_gateway.transit_gateway_arn
+output "transit_gateway_ids" {
+  description = "Transit Gateway ID per enabled region. Spokes attach to the one in their region."
+  value       = { for region, hub in local.regional_hubs : region => hub.transit_gateway_id }
 }
 
-output "egress_vpc_id" {
-  description = "ID of the centralized egress / inspection VPC."
-  value       = aws_vpc.egress.id
+output "tgw_route_table_ids" {
+  description = "TGW route table IDs (spokes, inspection) per enabled region."
+  value       = { for region, hub in local.regional_hubs : region => hub.route_table_ids }
 }
 
-output "public_subnet_ids" {
-  description = "IDs of the public (NAT) subnets in the egress VPC."
-  value       = aws_subnet.public[*].id
+output "inspection_vpc_ids" {
+  description = "Inspection + egress VPC ID per enabled region."
+  value       = { for region, hub in local.regional_hubs : region => hub.inspection_vpc_id }
 }
 
-output "private_subnet_ids" {
-  description = "IDs of the private subnets in the egress VPC."
-  value       = aws_subnet.private[*].id
+output "firewall_arns" {
+  description = "Network Firewall ARN per enabled region."
+  value       = { for region, hub in local.regional_hubs : region => hub.firewall_arn }
 }
 
-output "nat_gateway_ids" {
-  description = "IDs of the per-AZ NAT gateways."
-  value       = aws_nat_gateway.this[*].id
+output "nat_public_ips" {
+  description = "Centralized egress public IPs per enabled region."
+  value       = { for region, hub in local.regional_hubs : region => hub.nat_public_ips }
 }

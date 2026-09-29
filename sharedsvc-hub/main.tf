@@ -6,6 +6,10 @@
 #   - A private shared-services VPC the zone is associated with.
 #   - ECR repositories for golden/base container images, KMS-encrypted with
 #     immutable tags and scan-on-push.
+#   - The GitHub Actions OIDC provider and CI roles for the landing zone
+#     pipeline (this account is the single CI/CD entry point into AWS).
+#   - An optional TGW attachment so shared services reach the other spokes
+#     and centralized, inspected egress.
 ###############################################################################
 
 data "aws_availability_zones" "available" {
@@ -15,6 +19,7 @@ data "aws_availability_zones" "available" {
 locals {
   azs                  = slice(data.aws_availability_zones.available.names, 0, var.az_count)
   private_subnet_cidrs = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 4, i)]
+  tgw_subnet_cidrs     = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 12, 3840 + i)]
 }
 
 # -----------------------------------------------------------------------------
@@ -179,4 +184,70 @@ resource "aws_ecr_lifecycle_policy" "this" {
       },
     ]
   })
+}
+
+# -----------------------------------------------------------------------------
+# Transit Gateway connectivity (optional)
+# -----------------------------------------------------------------------------
+resource "aws_subnet" "tgw" {
+  count = var.transit_gateway_id != null ? var.az_count : 0
+
+  vpc_id            = aws_vpc.shared.id
+  cidr_block        = local.tgw_subnet_cidrs[count.index]
+  availability_zone = local.azs[count.index]
+
+  tags = {
+    Name = "acme-sharedsvc-tgw-${local.azs[count.index]}"
+    Tier = "tgw"
+  }
+}
+
+resource "aws_ec2_transit_gateway_vpc_attachment" "this" {
+  count = var.transit_gateway_id != null ? 1 : 0
+
+  transit_gateway_id = var.transit_gateway_id
+  vpc_id             = aws_vpc.shared.id
+  subnet_ids         = aws_subnet.tgw[*].id
+
+  tags = { Name = "acme-sharedsvc-tgw-attachment" }
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.shared.id
+
+  tags = { Name = "acme-sharedsvc-private-rt" }
+}
+
+resource "aws_route" "private_default_to_tgw" {
+  count = var.transit_gateway_id != null ? 1 : 0
+
+  route_table_id         = aws_route_table.private.id
+  destination_cidr_block = "0.0.0.0/0"
+  transit_gateway_id     = var.transit_gateway_id
+
+  depends_on = [aws_ec2_transit_gateway_vpc_attachment.this]
+}
+
+resource "aws_route_table_association" "private" {
+  count = var.az_count
+
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
+}
+
+# -----------------------------------------------------------------------------
+# GitHub Actions OIDC + CI roles for the landing zone pipeline
+# -----------------------------------------------------------------------------
+module "github_oidc" {
+  source = "../modules/github-oidc"
+  count  = var.github_repo != null ? 1 : 0
+
+  github_org        = var.github_org
+  github_repo       = var.github_repo
+  apply_environment = var.github_apply_environment
+  organization_id   = var.organization_id
+  state_bucket_arn  = var.state_bucket_arn
+  lock_table_arn    = var.lock_table_arn
+
+  tags = var.tags
 }

@@ -9,6 +9,7 @@ variable "aws_service_access_principals" {
     "sso.amazonaws.com",
     "ram.amazonaws.com",
     "account.amazonaws.com",
+    "member.org.stacksets.cloudformation.amazonaws.com",
   ]
 }
 

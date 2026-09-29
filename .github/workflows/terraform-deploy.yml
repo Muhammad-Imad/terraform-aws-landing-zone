@@ -1,0 +1,340 @@
+name: Terraform Plan & Apply
+
+# Keyless plan/apply for the member-account roots.
+#
+#   pull_request -> detect affected roots -> plan (read-only role) -> PR comment
+#   push to main -> detect affected roots -> plan + apply, gated by the
+#                   "production" GitHub Environment (required reviewers)
+#   manual       -> choose roots; optionally exclude modules/resources by name
+#                   (break-glass for a regional outage, see README)
+#
+# Auth chain (no static AWS keys anywhere):
+#   GitHub OIDC token -> lz-ci-plan / lz-ci-apply (CI/CD account)
+#     -> state backend (S3 + DynamoDB lock) with those credentials
+#     -> provider assume_role -> lz-tf-plan / lz-tf-apply (member account)
+#
+# organization-hub and identity-hub run in the management account, which has
+# no CI trust by design; they are applied manually (break-glass).
+#
+# Required configuration:
+#   Repository variables : AWS_PLAN_ROLE_ARN, TF_STATE_BUCKET, TF_LOCK_TABLE,
+#                          TF_STATE_REGION
+#   Environment variable : AWS_APPLY_ROLE_ARN (in the "production" environment)
+#   Secrets (per root)   : TFVARS_NETWORK_HUB, TFVARS_SHAREDSVC_HUB, ... holding
+#                          that root's tfvars (keeps real IDs out of the repo)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      roots:
+        description: "Comma-separated roots to run, or 'all' (e.g. network-hub,sharedsvc-hub)"
+        type: string
+        default: all
+      exclude:
+        description: "Break-glass: skip top-level modules/resources whose name contains any of these comma-separated words (e.g. 'secondary')"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: "1.9.5"
+  TF_INPUT: "false"
+  TF_IN_AUTOMATION: "true"
+  # Roots reachable from CI (member accounts only).
+  CI_ROOTS: "network-hub logarchive-hub audit-hub sharedsvc-hub workloads-hub"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Work out which roots a change affects.
+  # Module dependencies are discovered from the `source = "../modules/..."`
+  # lines, so there is no hand-maintained dependency map to drift.
+  # ---------------------------------------------------------------------------
+  detect:
+    name: Detect affected roots
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      any: ${{ steps.matrix.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build matrix
+        id: matrix
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+          INPUT_ROOTS: ${{ inputs.roots }}
+        run: |
+          set -euo pipefail
+
+          # Recursively list the local modules a directory depends on.
+          module_deps() {
+            local dir="$1"
+            grep -hoE 'source[[:space:]]*=[[:space:]]*"\.\./[^"]+"' "$dir"/*.tf 2>/dev/null \
+              | sed -E 's/.*"(\.\.\/[^"]+)"/\1/' \
+              | while read -r rel; do
+                  local target
+                  target=$(realpath --relative-to=. "$dir/$rel")
+                  echo "$target"
+                  module_deps "$target"
+                done | sort -u
+          }
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$INPUT_ROOTS" = "all" ] || [ -z "$INPUT_ROOTS" ]; then
+              selected="$CI_ROOTS"
+            else
+              selected=$(echo "$INPUT_ROOTS" | tr ',' ' ')
+            fi
+          else
+            if [ "$EVENT" = "pull_request" ]; then
+              changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+            elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              changed=$(git diff --name-only HEAD~1 HEAD)
+            else
+              changed=$(git diff --name-only "$BEFORE" HEAD)
+            fi
+            echo "Changed files:"; echo "$changed"
+
+            selected=""
+            for root in $CI_ROOTS; do
+              # The root itself, every module it uses, or this workflow.
+              paths="$root $(module_deps "$root" | tr '\n' ' ') .github/workflows/terraform-deploy.yml"
+              for p in $paths; do
+                if echo "$changed" | grep -qE "^${p}(/|$)"; then
+                  selected="$selected $root"
+                  break
+                fi
+              done
+            done
+          fi
+
+          entries=()
+          for root in $selected; do
+            if ! echo " $CI_ROOTS " | grep -q " $root "; then
+              echo "::warning::Skipping '$root' (not a CI root)"; continue
+            fi
+            suffix=$(echo "$root" | tr '[:lower:]-' '[:upper:]_')
+            entries+=("{\"root\":\"$root\",\"secret\":\"TFVARS_${suffix}\"}")
+          done
+
+          if [ ${#entries[@]} -eq 0 ]; then
+            echo "No affected roots."
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+          else
+            matrix="{\"include\":[$(IFS=,; echo "${entries[*]}")]}"
+            echo "$matrix" | jq .
+            echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Pull requests: plan with read-only credentials and comment on the PR.
+  # ---------------------------------------------------------------------------
+  plan:
+    name: plan / ${{ matrix.root }}
+    needs: detect
+    if: github.event_name == 'pull_request' && needs.detect.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: lz-plan-${{ github.run_id }}
+          aws-region: ${{ vars.TF_STATE_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Write tfvars from secret
+        env:
+          TFVARS: ${{ secrets[matrix.secret] }}
+        run: |
+          if [ -z "$TFVARS" ]; then
+            echo "::error::Secret ${{ matrix.secret }} is not set"; exit 1
+          fi
+          printf '%s\n' "$TFVARS" > ci.auto.tfvars
+
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ matrix.root }}/terraform.tfstate" \
+            -backend-config="region=${{ vars.TF_STATE_REGION }}" \
+            -backend-config="dynamodb_table=${{ vars.TF_LOCK_TABLE }}" \
+            -backend-config="encrypt=true"
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -no-color -lock-timeout=5m \
+            -var "terraform_execution_role=lz-tf-plan" \
+            -out=tfplan > plan.txt 2>&1
+          code=$?
+          cat plan.txt
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Comment plan on PR
+        uses: actions/github-script@v7
+        env:
+          ROOT: ${{ matrix.root }}
+          EXITCODE: ${{ steps.plan.outputs.exitcode }}
+        with:
+          script: |
+            const fs = require('fs');
+            const root = process.env.ROOT;
+            const ok = process.env.EXITCODE === '0';
+            let out = fs.readFileSync(`${root}/plan.txt`, 'utf8');
+
+            // Keep only the part reviewers care about.
+            const i = out.indexOf('Terraform will perform the following actions:');
+            if (i !== -1) out = out.substring(i);
+            if (out.length > 60000) out = out.substring(0, 60000) + '\n\n... (truncated, see job log)';
+
+            const marker = `<!-- tf-plan:${root} -->`;
+            const body = [
+              marker,
+              `### Terraform plan: \`${root}\` ${ok ? '✅' : '❌'}`,
+              '<details><summary>Show plan</summary>',
+              '',
+              '```',
+              out,
+              '```',
+              '</details>',
+            ].join('\n');
+
+            // Update the previous comment for this root instead of adding a new one.
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+      - name: Fail if plan failed
+        if: steps.plan.outputs.exitcode != '0'
+        run: exit 1
+
+  # ---------------------------------------------------------------------------
+  # main / manual: plan + apply the exact same plan, after human approval.
+  # ---------------------------------------------------------------------------
+  apply:
+    name: apply / ${{ matrix.root }}
+    needs: detect
+    if: github.event_name != 'pull_request' && needs.detect.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: terraform-${{ matrix.root }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: lz-apply-${{ github.run_id }}
+          aws-region: ${{ vars.TF_STATE_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Write tfvars from secret
+        env:
+          TFVARS: ${{ secrets[matrix.secret] }}
+        run: |
+          if [ -z "$TFVARS" ]; then
+            echo "::error::Secret ${{ matrix.secret }} is not set"; exit 1
+          fi
+          printf '%s\n' "$TFVARS" > ci.auto.tfvars
+
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ matrix.root }}/terraform.tfstate" \
+            -backend-config="region=${{ vars.TF_STATE_REGION }}" \
+            -backend-config="dynamodb_table=${{ vars.TF_LOCK_TABLE }}" \
+            -backend-config="encrypt=true"
+
+      # Break-glass for a regional outage: target every top-level module and
+      # resource EXCEPT the ones matching the exclude words, so a region that
+      # is down is neither refreshed nor touched. Nothing in the config
+      # changes, so nothing gets destroyed. Remove the input once the region
+      # recovers and run a normal (untargeted) apply.
+      - name: Build target flags
+        env:
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXCLUDE:-}" ]; then
+            echo "TF_TARGETS=" >> "$GITHUB_ENV"; exit 0
+          fi
+          pattern=$(echo "$EXCLUDE" | tr ',' '\n' | sed '/^$/d' | paste -sd'|' -)
+          targets=""
+          while read -r name; do
+            if echo "$name" | grep -qE "$pattern"; then echo "SKIP module.$name"
+            else targets="$targets -target=module.$name"; fi
+          done < <(sed -nE 's/^module "([^"]+)".*/\1/p' ./*.tf)
+          while read -r type name; do
+            if echo "$name" | grep -qE "$pattern"; then echo "SKIP $type.$name"
+            else targets="$targets -target=$type.$name"; fi
+          done < <(sed -nE 's/^resource "([^"]+)" "([^"]+)".*/\1 \2/p' ./*.tf)
+          echo "::warning::Break-glass targeted apply, excluding: $EXCLUDE"
+          echo "TF_TARGETS=$targets" >> "$GITHUB_ENV"
+
+      - name: Plan
+        run: |
+          terraform plan -no-color -lock-timeout=5m \
+            -var "terraform_execution_role=lz-tf-apply" \
+            $TF_TARGETS -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "### Plan: \`${{ matrix.root }}\`"
+            echo '```'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply
+        run: terraform apply -no-color -lock-timeout=5m tfplan

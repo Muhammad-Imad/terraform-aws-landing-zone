@@ -86,3 +86,8 @@ enable_deny_leave_org_scp     = true
 enable_deny_root_user_scp     = true
 enable_require_imdsv2_scp     = true
 enable_region_restriction_scp = true
+
+# Account hosting the GitHub OIDC CI roles (shared services). Enables the
+# StackSet that creates lz-tf-plan / lz-tf-apply in every member account.
+cicd_account_id          = "555555555555"
+executor_role_target_ous = ["security", "infrastructure", "workloads"]

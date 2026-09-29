@@ -1,218 +1,154 @@
 ###############################################################################
 # Network hub
 #
-# Owns the centralized Transit Gateway (shared with the organization) and the
-# centralized egress / inspection VPC. Spoke accounts attach their VPCs to the
-# shared TGW and route internet-bound traffic through this account's NAT
-# gateways for consolidated egress and inspection.
+# Deploys one regional network hub (Transit Gateway + Network Firewall
+# inspection/egress VPC) per enabled region slot, and a full mesh of TGW
+# peerings between the enabled regions.
+#
+#   primary  <---->  secondary
+#       \              /
+#        \            /
+#          tertiary
+#
+# See modules/network-region for the per-region traffic design and
+# docs/ARCHITECTURE.md for the end-to-end flows.
 ###############################################################################
 
-data "aws_availability_zones" "available" {
-  state = "available"
-}
-
 locals {
-  azs = slice(data.aws_availability_zones.available.names, 0, var.az_count)
-
-  # Deterministic per-AZ subnet CIDRs carved out of the egress VPC CIDR.
-  # Public subnets occupy the low /20 blocks, private subnets the next ones.
-  public_subnet_cidrs  = [for i in range(var.az_count) : cidrsubnet(var.egress_vpc_cidr, 4, i)]
-  private_subnet_cidrs = [for i in range(var.az_count) : cidrsubnet(var.egress_vpc_cidr, 4, i + 8)]
+  enabled = { for slot, cfg in var.regions : slot => cfg.enabled }
 }
 
 # -----------------------------------------------------------------------------
-# Egress / inspection VPC
+# Regional hubs
 # -----------------------------------------------------------------------------
-resource "aws_vpc" "egress" {
-  cidr_block           = var.egress_vpc_cidr
-  enable_dns_support   = true
-  enable_dns_hostnames = true
+module "region_primary" {
+  source = "../modules/network-region"
+  count  = local.enabled["primary"] ? 1 : 0
 
-  tags = { Name = "${var.tgw_name}-egress" }
+  providers = { aws = aws.primary }
+
+  name                   = var.name
+  region_short           = var.regions.primary.short_name
+  amazon_side_asn        = var.regions.primary.amazon_side_asn
+  inspection_vpc_cidr    = var.regions.primary.inspection_vpc_cidr
+  spoke_attachments      = var.regions.primary.spoke_attachments
+  organization_arn       = var.organization_arn
+  internal_cidrs         = var.internal_cidrs
+  egress_allowed_domains = var.egress_allowed_domains
+  az_count               = var.az_count
+  tags                   = var.tags
 }
 
-resource "aws_internet_gateway" "egress" {
-  vpc_id = aws_vpc.egress.id
+module "region_secondary" {
+  source = "../modules/network-region"
+  count  = local.enabled["secondary"] ? 1 : 0
 
-  tags = { Name = "${var.tgw_name}-egress-igw" }
+  providers = { aws = aws.secondary }
+
+  name                   = var.name
+  region_short           = var.regions.secondary.short_name
+  amazon_side_asn        = var.regions.secondary.amazon_side_asn
+  inspection_vpc_cidr    = var.regions.secondary.inspection_vpc_cidr
+  spoke_attachments      = var.regions.secondary.spoke_attachments
+  organization_arn       = var.organization_arn
+  internal_cidrs         = var.internal_cidrs
+  egress_allowed_domains = var.egress_allowed_domains
+  az_count               = var.az_count
+  tags                   = var.tags
 }
 
-resource "aws_subnet" "public" {
-  count = var.az_count
+module "region_tertiary" {
+  source = "../modules/network-region"
+  count  = local.enabled["tertiary"] ? 1 : 0
 
-  vpc_id            = aws_vpc.egress.id
-  cidr_block        = local.public_subnet_cidrs[count.index]
-  availability_zone = local.azs[count.index]
+  providers = { aws = aws.tertiary }
 
-  # Egress NAT lives here; instances are not launched into these subnets, so
-  # public IP auto-assignment stays off.
-  map_public_ip_on_launch = false
+  name                   = var.name
+  region_short           = var.regions.tertiary.short_name
+  amazon_side_asn        = var.regions.tertiary.amazon_side_asn
+  inspection_vpc_cidr    = var.regions.tertiary.inspection_vpc_cidr
+  spoke_attachments      = var.regions.tertiary.spoke_attachments
+  organization_arn       = var.organization_arn
+  internal_cidrs         = var.internal_cidrs
+  egress_allowed_domains = var.egress_allowed_domains
+  az_count               = var.az_count
+  tags                   = var.tags
+}
 
-  tags = {
-    Name = "${var.tgw_name}-egress-public-${local.azs[count.index]}"
-    Tier = "public"
+# -----------------------------------------------------------------------------
+# Inter-region TGW peering (full mesh between enabled regions)
+# -----------------------------------------------------------------------------
+module "peering_primary_secondary" {
+  source = "../modules/tgw-peering"
+  count  = local.enabled["primary"] && local.enabled["secondary"] ? 1 : 0
+
+  providers = {
+    aws.requester = aws.primary
+    aws.accepter  = aws.secondary
   }
-}
 
-resource "aws_subnet" "private" {
-  count = var.az_count
+  name            = "${var.name}-${var.regions.primary.short_name}-${var.regions.secondary.short_name}"
+  accepter_region = var.regions.secondary.region
 
-  vpc_id            = aws_vpc.egress.id
-  cidr_block        = local.private_subnet_cidrs[count.index]
-  availability_zone = local.azs[count.index]
+  requester_tgw_id                    = module.region_primary[0].transit_gateway_id
+  requester_spokes_route_table_id     = module.region_primary[0].route_table_ids["spokes"]
+  requester_inspection_route_table_id = module.region_primary[0].route_table_ids["inspection"]
+  requester_region_cidr               = var.regions.primary.region_cidr
 
-  tags = {
-    Name = "${var.tgw_name}-egress-private-${local.azs[count.index]}"
-    Tier = "private"
-  }
-}
-
-# -----------------------------------------------------------------------------
-# NAT gateways (one per AZ for resilience)
-# -----------------------------------------------------------------------------
-resource "aws_eip" "nat" {
-  count = var.az_count
-
-  domain = "vpc"
-
-  tags = { Name = "${var.tgw_name}-nat-${local.azs[count.index]}" }
-}
-
-resource "aws_nat_gateway" "this" {
-  count = var.az_count
-
-  allocation_id = aws_eip.nat[count.index].id
-  subnet_id     = aws_subnet.public[count.index].id
-
-  tags = { Name = "${var.tgw_name}-nat-${local.azs[count.index]}" }
-
-  depends_on = [aws_internet_gateway.egress]
-}
-
-# -----------------------------------------------------------------------------
-# Route tables
-# -----------------------------------------------------------------------------
-resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.egress.id
-
-  tags = { Name = "${var.tgw_name}-egress-public" }
-}
-
-resource "aws_route" "public_internet" {
-  route_table_id         = aws_route_table.public.id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.egress.id
-}
-
-resource "aws_route_table_association" "public" {
-  count = var.az_count
-
-  subnet_id      = aws_subnet.public[count.index].id
-  route_table_id = aws_route_table.public.id
-}
-
-# One private route table per AZ so each AZ egresses through its local NAT GW.
-resource "aws_route_table" "private" {
-  count = var.az_count
-
-  vpc_id = aws_vpc.egress.id
-
-  tags = { Name = "${var.tgw_name}-egress-private-${local.azs[count.index]}" }
-}
-
-resource "aws_route" "private_nat" {
-  count = var.az_count
-
-  route_table_id         = aws_route_table.private[count.index].id
-  destination_cidr_block = "0.0.0.0/0"
-  nat_gateway_id         = aws_nat_gateway.this[count.index].id
-}
-
-resource "aws_route_table_association" "private" {
-  count = var.az_count
-
-  subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private[count.index].id
-}
-
-# -----------------------------------------------------------------------------
-# VPC flow logs -> CloudWatch Logs
-# -----------------------------------------------------------------------------
-data "aws_iam_policy_document" "flow_logs_assume" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-
-    principals {
-      type        = "Service"
-      identifiers = ["vpc-flow-logs.amazonaws.com"]
-    }
-  }
-}
-
-data "aws_iam_policy_document" "flow_logs_permissions" {
-  statement {
-    effect = "Allow"
-    actions = [
-      "logs:CreateLogGroup",
-      "logs:CreateLogStream",
-      "logs:PutLogEvents",
-      "logs:DescribeLogGroups",
-      "logs:DescribeLogStreams",
-    ]
-    resources = ["${aws_cloudwatch_log_group.flow_logs.arn}:*"]
-  }
-}
-
-# tfsec:ignore:aws-cloudwatch-log-group-customer-key flow logs use the default service encryption
-resource "aws_cloudwatch_log_group" "flow_logs" {
-  name              = "/aws/vpc/${var.tgw_name}-egress/flow-logs"
-  retention_in_days = 365
-}
-
-resource "aws_iam_role" "flow_logs" {
-  name               = "${var.tgw_name}-egress-flow-logs"
-  assume_role_policy = data.aws_iam_policy_document.flow_logs_assume.json
-}
-
-resource "aws_iam_role_policy" "flow_logs" {
-  name   = "flow-logs-delivery"
-  role   = aws_iam_role.flow_logs.id
-  policy = data.aws_iam_policy_document.flow_logs_permissions.json
-}
-
-resource "aws_flow_log" "egress" {
-  vpc_id          = aws_vpc.egress.id
-  traffic_type    = "ALL"
-  iam_role_arn    = aws_iam_role.flow_logs.arn
-  log_destination = aws_cloudwatch_log_group.flow_logs.arn
-}
-
-# -----------------------------------------------------------------------------
-# Centralized Transit Gateway (shared with the organization)
-# -----------------------------------------------------------------------------
-module "transit_gateway" {
-  source = "../modules/transit-gateway"
-
-  name                           = var.tgw_name
-  route_tables                   = ["prod", "nonprod", "egress"]
-  share_with_organization_arn    = var.organization_arn
-  auto_accept_shared_attachments = true
-  enable_dns_support             = true
+  accepter_tgw_id                    = module.region_secondary[0].transit_gateway_id
+  accepter_spokes_route_table_id     = module.region_secondary[0].route_table_ids["spokes"]
+  accepter_inspection_route_table_id = module.region_secondary[0].route_table_ids["inspection"]
+  accepter_region_cidr               = var.regions.secondary.region_cidr
 
   tags = var.tags
 }
 
-# Attach the egress VPC to the TGW via the private subnets.
-resource "aws_ec2_transit_gateway_vpc_attachment" "egress" {
-  transit_gateway_id = module.transit_gateway.transit_gateway_id
-  vpc_id             = aws_vpc.egress.id
-  subnet_ids         = aws_subnet.private[*].id
+module "peering_primary_tertiary" {
+  source = "../modules/tgw-peering"
+  count  = local.enabled["primary"] && local.enabled["tertiary"] ? 1 : 0
 
-  # The network account owns both the TGW and this VPC, so let the default
-  # association/propagation be managed explicitly via the egress route table.
-  transit_gateway_default_route_table_association = false
-  transit_gateway_default_route_table_propagation = false
+  providers = {
+    aws.requester = aws.primary
+    aws.accepter  = aws.tertiary
+  }
 
-  tags = { Name = "${var.tgw_name}-egress-attachment" }
+  name            = "${var.name}-${var.regions.primary.short_name}-${var.regions.tertiary.short_name}"
+  accepter_region = var.regions.tertiary.region
+
+  requester_tgw_id                    = module.region_primary[0].transit_gateway_id
+  requester_spokes_route_table_id     = module.region_primary[0].route_table_ids["spokes"]
+  requester_inspection_route_table_id = module.region_primary[0].route_table_ids["inspection"]
+  requester_region_cidr               = var.regions.primary.region_cidr
+
+  accepter_tgw_id                    = module.region_tertiary[0].transit_gateway_id
+  accepter_spokes_route_table_id     = module.region_tertiary[0].route_table_ids["spokes"]
+  accepter_inspection_route_table_id = module.region_tertiary[0].route_table_ids["inspection"]
+  accepter_region_cidr               = var.regions.tertiary.region_cidr
+
+  tags = var.tags
+}
+
+module "peering_secondary_tertiary" {
+  source = "../modules/tgw-peering"
+  count  = local.enabled["secondary"] && local.enabled["tertiary"] ? 1 : 0
+
+  providers = {
+    aws.requester = aws.secondary
+    aws.accepter  = aws.tertiary
+  }
+
+  name            = "${var.name}-${var.regions.secondary.short_name}-${var.regions.tertiary.short_name}"
+  accepter_region = var.regions.tertiary.region
+
+  requester_tgw_id                    = module.region_secondary[0].transit_gateway_id
+  requester_spokes_route_table_id     = module.region_secondary[0].route_table_ids["spokes"]
+  requester_inspection_route_table_id = module.region_secondary[0].route_table_ids["inspection"]
+  requester_region_cidr               = var.regions.secondary.region_cidr
+
+  accepter_tgw_id                    = module.region_tertiary[0].transit_gateway_id
+  accepter_spokes_route_table_id     = module.region_tertiary[0].route_table_ids["spokes"]
+  accepter_inspection_route_table_id = module.region_tertiary[0].route_table_ids["inspection"]
+  accepter_region_cidr               = var.regions.tertiary.region_cidr
+
+  tags = var.tags
 }

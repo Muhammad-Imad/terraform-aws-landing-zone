@@ -22,3 +22,8 @@ output "scp_policy_ids" {
   description = "Map of enabled Service Control Policy friendly name => policy ID."
   value       = module.service_control_policies.policy_ids
 }
+
+output "executor_roles_stack_set_id" {
+  description = "ID of the Terraform executor roles StackSet, or null if disabled."
+  value       = try(module.terraform_executor_roles[0].stack_set_id, null)
+}
