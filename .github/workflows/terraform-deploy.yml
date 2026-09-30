@@ -57,6 +57,9 @@ jobs:
   # ---------------------------------------------------------------------------
   detect:
     name: Detect affected roots
+    # Reference implementation: the whole pipeline is skipped (not failed)
+    # until AWS is wired up by setting the AWS_PLAN_ROLE_ARN repo variable.
+    if: vars.AWS_PLAN_ROLE_ARN != ''
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}

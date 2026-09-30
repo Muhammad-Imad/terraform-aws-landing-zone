@@ -8,6 +8,11 @@
 
 > A production-shaped, multi-account **AWS Landing Zone** reference architecture built with Terraform — hub-and-spoke organization, centralized networking, identity, logging, and security guardrails.
 
+> **Reference implementation.** This repository is a portfolio prototype: it
+> is validated in CI (`fmt`, `validate`, `tflint`, `tfsec`) but is not deployed
+> to a live AWS organization. The plan/apply pipeline stays skipped until the
+> `AWS_PLAN_ROLE_ARN` repository variable is set.
+
 This repository demonstrates how to bootstrap and govern a multi-account AWS
 estate from scratch using AWS Organizations, Service Control Policies,
 delegated security administration, a Transit Gateway hub, centralized egress,
